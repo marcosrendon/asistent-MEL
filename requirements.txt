@@ -1,2 +1,3 @@
 requests
 piper-tts
+edge-tts
