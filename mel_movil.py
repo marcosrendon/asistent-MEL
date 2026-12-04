@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 Extensión Móvil en la Nube (PWA) para MEL estilo ChatGPT:
-- Vista inicial limpia 100% enfocada en el chat de texto e imágenes.
-- Modo "Conversación Flotante" a pantalla completa con el orbe fluido gigante,
-  reconocimiento de voz del celular y respuesta con la voz Piper (daniela.onnx).
-- Protección anti-bloqueo con AbortController (25s) y bandera de turno único.
-- Sincronización bidireccional con la memoria SQLite (mel_memoria.db) de la PC.
+- Respuesta de texto instantánea en /api/chat (1-2s) sin bloquear el orbe.
+- Síntesis de voz Piper (daniela.onnx) desacoplada en /api/tts para evitar BrokenPipeError.
+- Modo "Conversación Flotante" a pantalla completa con orbe líquido gigante.
+- Sincronización bidireccional con mel_memoria.db de la PC.
 """
 
 import os
@@ -60,13 +59,12 @@ LLAMA_SYSTEM_PROMPT = (
     "Eres MEL, una asistente personal con voz femenina argentina. "
     "Tu idioma habitual es español rioplatense de Argentina, con un toque criollo y "
     "gaucho suave, cálido y auténtico. Usá voseo de manera natural: vos, tenés, podés, "
-    "querés, mirá, contame. Respondé de forma clara, directa y natural para ser leída en voz alta. "
-    "Evitá Markdown, asteriscos o emojis innecesarios. Si no sabés un dato, decilo y no inventes."
+    "querés, mirá, contame. Respondé de forma breve, clara y directa (máximo 2 o 3 oraciones) "
+    "para ser leída en voz alta. Evitá Markdown, asteriscos o emojis innecesarios."
 )
 
 
 def asegurar_modelo_voz():
-    """Descarga daniela.onnx y daniela.onnx.json desde Hugging Face si no existen."""
     try:
         if not os.path.exists(VOICE_JSON_PATH) or os.path.getsize(VOICE_JSON_PATH) < 500:
             print("[MEL Móvil] Descargando configuración daniela.onnx.json...")
@@ -94,14 +92,13 @@ voice_piper = None
 syn_config = None
 voice_lock = threading.Lock()
 
-# Carga Piper solo al ejecutar como servidor principal (Render), no al importarlo desde mel_gui.py en Windows
 if __name__ == "__main__" and PiperVoice is not None and asegurar_modelo_voz():
     try:
         voice_piper = PiperVoice.load(VOICE_PATH)
         if SynthesisConfig is not None:
             syn_config = SynthesisConfig(
                 speaker_id=None,
-                length_scale=1.05,
+                length_scale=1.02,
                 noise_scale=0.18,
                 noise_w_scale=0.30,
                 volume=0.92,
@@ -123,7 +120,7 @@ def preparar_texto_para_voz(texto):
     texto = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"\1 por ciento", texto)
     texto = re.sub(r"[\[\]{}<>*_`|\\~^#]", " ", texto)
     texto = re.sub(r"\s+", " ", texto).strip()
-    return texto
+    return texto[:260]
 
 
 def sintetizar_wav_piper(texto):
@@ -283,10 +280,10 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                     "model": mod,
                     "messages": mensajes,
                     "temperature": 0.3,
-                    "max_tokens": 1000,
+                    "max_tokens": 700,
                 }
                 if mod.startswith("openai/gpt-oss"):
-                    payload["max_completion_tokens"] = 1000
+                    payload["max_completion_tokens"] = 700
                     payload.pop("max_tokens", None)
                 r = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -321,7 +318,7 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                         "model": mod,
                         "messages": mensajes,
                         "temperature": 0.3,
-                        "max_tokens": 1000,
+                        "max_tokens": 700,
                     },
                     timeout=(5, 15),
                 )
@@ -354,8 +351,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       flex-direction: column;
       overflow: hidden;
     }
-
-    /* BARRA SUPERIOR MINIMALISTA ESTILO CHATGPT */
     .top-bar {
       height: 52px;
       padding: 0 16px;
@@ -390,8 +385,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       border-radius: 999px;
       cursor: pointer;
     }
-
-    /* ÁREA DE CHAT LIMPIA */
     .chat-container {
       flex: 1;
       overflow-y: auto;
@@ -438,8 +431,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       margin-bottom: 8px;
       display: block;
     }
-
-    /* VISTA PREVIA DE IMAGEN */
     .preview-bar {
       display: none;
       align-items: center;
@@ -464,8 +455,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       padding: 5px 10px;
       font-size: 12px;
     }
-
-    /* BARRA INFERIOR ESTILO CHATGPT CON BOTÓN DE CONVERSACIÓN FLOTANTE */
     .bottom-bar {
       padding: 10px 12px 14px;
       background: #020617;
@@ -519,7 +508,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       justify-content: center;
       cursor: pointer;
     }
-    /* BOTÓN CIRCULAR DE MODO VOZ FLOTANTE */
     .btn-voice-mode {
       width: 44px;
       height: 44px;
@@ -535,10 +523,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       box-shadow: 0 4px 14px rgba(14, 165, 233, 0.35);
       flex-shrink: 0;
     }
-
-    /* ============================================================
-       MODO CONVERSACIÓN FLOTANTE A PANTALLA COMPLETA (ORBE GIGANTE)
-       ============================================================ */
     .voice-overlay {
       position: fixed;
       inset: 0;
@@ -626,13 +610,11 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
 </head>
 <body>
 
-  <!-- ENCABEZADO MINIMALISTA -->
   <div class="top-bar">
     <div class="top-title"><span class="dot-online"></span> MEL</div>
     <button class="btn-sync-mini" onclick="cargarHistorial()">↻ Memoria PC</button>
   </div>
 
-  <!-- CHAT PRINCIPAL (SOLO TEXTO E IMÁGENES AL ENTRAR) -->
   <div class="chat-container" id="chat">
     <div class="empty-state" id="emptyState">
       <h2>¿En qué te ayudo hoy?</h2>
@@ -640,14 +622,12 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- VISTA PREVIA DE IMAGEN -->
   <div class="preview-bar" id="previewBar">
     <img id="previewImg" src="" alt="Vista previa" />
     <span style="font-size:13px;color:#cbd5e1;">Imagen adjunta</span>
     <button onclick="limpiarImagen()">Quitar</button>
   </div>
 
-  <!-- BARRA INFERIOR ESTILO CHATGPT -->
   <div class="bottom-bar">
     <div class="pill-input">
       <input type="file" id="fileInput" accept="image/*" style="display:none" onchange="seleccionarImagen(event)" />
@@ -661,13 +641,9 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       />
       <button class="btn-send" id="btnSend" onclick="enviarMensajeTexto()">↑</button>
     </div>
-    <!-- BOTÓN PARA ABRIR CONVERSACIÓN FLOTANTE A PANTALLA COMPLETA -->
     <button class="btn-voice-mode" id="btnAbrirVoz" onclick="abrirModoVoz()" title="Conversación de voz">🎙️</button>
   </div>
 
-  <!-- ============================================================
-       OVERLAY DE CONVERSACIÓN FLOTANTE A PANTALLA COMPLETA
-       ============================================================ -->
   <div class="voice-overlay" id="voiceOverlay">
     <div class="voice-header">
       <span>● MEL Voz en Vivo</span>
@@ -828,8 +804,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       const payload = {
         mensaje: texto,
         imagen_b64: imagenBase64,
-        mime_type: imagenMime,
-        con_voz: false
+        mime_type: imagenMime
       };
 
       mensajeInput.value = '';
@@ -842,7 +817,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       chat.scrollTop = chat.scrollHeight;
 
       const controlador = new AbortController();
-      const timer = setTimeout(() => controlador.abort(), 25000);
+      const timer = setTimeout(() => controlador.abort(), 20000);
 
       try {
         const res = await fetch('/api/chat', {
@@ -933,26 +908,48 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       estadoVozBadge.textContent = 'Pensando...';
       agregarBurbuja('user', textoUsuario);
 
-      const controlador = new AbortController();
-      const timer = setTimeout(() => controlador.abort(), 25000);
+      const ctrlChat = new AbortController();
+      const timerChat = setTimeout(() => ctrlChat.abort(), 18000);
 
       try {
+        // 1. Obtiene el texto en 1-2s
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mensaje: textoUsuario, con_voz: true }),
-          signal: controlador.signal
+          body: JSON.stringify({ mensaje: textoUsuario }),
+          signal: ctrlChat.signal
         });
-        clearTimeout(timer);
+        clearTimeout(timerChat);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         const resp = data.respuesta || 'No pude responder.';
         agregarBurbuja('mel', resp);
         subtituloVoz.textContent = resp;
+
+        // 2. Pide la voz Piper en un paso separado con timeout independiente
+        let audioB64 = null;
+        const ctrlTts = new AbortController();
+        const timerTts = setTimeout(() => ctrlTts.abort(), 14000);
+        try {
+          const resTts = await fetch('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ texto: resp }),
+            signal: ctrlTts.signal
+          });
+          clearTimeout(timerTts);
+          if (resTts.ok) {
+            const dataTts = await resTts.json();
+            audioB64 = dataTts.audio_b64 || null;
+          }
+        } catch (eTts) {
+          clearTimeout(timerTts);
+        }
+
         procesandoTurno = false;
-        reproducirRespuestaVozFull(resp, data.audio_b64 || null);
+        reproducirRespuestaVozFull(resp, audioB64);
       } catch (e) {
-        clearTimeout(timer);
+        clearTimeout(timerChat);
         procesandoTurno = false;
         estadoOrbe = 'escuchando';
         estadoVozBadge.textContent = 'Escuchando...';
@@ -1051,20 +1048,26 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
 
     def _enviar_json(self, codigo, obj):
         cuerpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(codigo)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(cuerpo)))
-        self.end_headers()
-        self.wfile.write(cuerpo)
+        try:
+            self.send_response(codigo)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(cuerpo)))
+            self.end_headers()
+            self.wfile.write(cuerpo)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         if self.path in {"/", "/index.html"}:
             html_bytes = HTML_APP_MOVIL.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_bytes)))
-            self.end_headers()
-            self.wfile.write(html_bytes)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         if self.path == "/api/historial":
@@ -1099,6 +1102,24 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path == "/api/tts":
+            longitud = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(longitud).decode("utf-8", errors="replace")
+            try:
+                datos = json.loads(raw)
+            except Exception:
+                self._enviar_json(400, {"ok": False, "error": "JSON inválido"})
+                return
+
+            texto = (datos.get("texto") or "").strip()
+            audio_b64 = ""
+            if texto:
+                wav_bytes = sintetizar_wav_piper(texto)
+                if wav_bytes:
+                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+            self._enviar_json(200, {"ok": True, "audio_b64": audio_b64})
+            return
+
         if self.path == "/api/chat":
             longitud = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(longitud).decode("utf-8", errors="replace")
@@ -1111,7 +1132,6 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
             mensaje = (datos.get("mensaje") or "").strip()
             imagen_b64 = datos.get("imagen_b64")
             mime_type = datos.get("mime_type") or "image/jpeg"
-            con_voz = bool(datos.get("con_voz", False))
 
             if "mi nombre es" in mensaje.lower():
                 nombre = mensaje.lower().split("mi nombre es", 1)[-1].strip(" .,!?¿¡")
@@ -1134,14 +1154,7 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
 
                 entrada_db = f"[Móvil - Imagen {nombre_img}] {mensaje or 'Análisis de imagen'}"
                 guardar_conversacion(entrada_db, respuesta[:1200])
-
-                audio_b64 = ""
-                if con_voz:
-                    wav_bytes = sintetizar_wav_piper(respuesta[:700])
-                    if wav_bytes:
-                        audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-
-                self._enviar_json(200, {"ok": True, "respuesta": respuesta, "audio_b64": audio_b64})
+                self._enviar_json(200, {"ok": True, "respuesta": respuesta})
                 return
 
             respuesta = consultar_ia_nube(mensaje)
@@ -1149,14 +1162,7 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
                 respuesta = "No pude conectarme con Groq ni OpenRouter. Revisá las claves API en Render."
 
             guardar_conversacion(f"[Móvil] {mensaje}", respuesta[:1200])
-
-            audio_b64 = ""
-            if con_voz:
-                wav_bytes = sintetizar_wav_piper(respuesta[:700])
-                if wav_bytes:
-                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-
-            self._enviar_json(200, {"ok": True, "respuesta": respuesta, "audio_b64": audio_b64})
+            self._enviar_json(200, {"ok": True, "respuesta": respuesta})
             return
 
         if self.path == "/api/sync":
