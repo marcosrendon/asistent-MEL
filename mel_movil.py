@@ -4,8 +4,7 @@ Extensión Móvil en la Nube (PWA) para MEL estilo ChatGPT:
 - Vista inicial limpia 100% enfocada en el chat de texto e imágenes.
 - Modo "Conversación Flotante" a pantalla completa con el orbe fluido gigante,
   reconocimiento de voz del celular y respuesta con la voz Piper (daniela.onnx).
-- Descarga automática del modelo de voz daniela.onnx desde Hugging Face para
-  evitar el límite de 25 MB en GitHub.
+- Protección anti-bloqueo con AbortController (25s) y bandera de turno único.
 - Sincronización bidireccional con la memoria SQLite (mel_memoria.db) de la PC.
 """
 
@@ -50,9 +49,10 @@ VOICE_JSON_URL = os.getenv(
 
 PUERTO_MOVIL = int(os.getenv("PORT") or os.getenv("MEL_MOVIL_PORT") or "8765")
 SYNC_TOKEN = os.getenv("MEL_SYNC_TOKEN", "mel_clave_secreta_2026")
+URL_NUBE_DEFAULT = os.getenv("MEL_NUBE_URL", "https://asistent-mel.onrender.com").rstrip("/")
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key") or ""
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY") or os.getenv("openrouter_api_key") or ""
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("groq_api_key") or "").strip()
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or os.getenv("openrouter_api_key") or "").strip()
 GROQ_MODEL = os.getenv("MEL_GROQ_MODEL", "openai/gpt-oss-20b").strip()
 OPENROUTER_MODEL = os.getenv("MEL_OPENROUTER_MODEL", "openrouter/free").strip()
 
@@ -70,14 +70,14 @@ def asegurar_modelo_voz():
     try:
         if not os.path.exists(VOICE_JSON_PATH) or os.path.getsize(VOICE_JSON_PATH) < 500:
             print("[MEL Móvil] Descargando configuración daniela.onnx.json...")
-            r_json = requests.get(VOICE_JSON_URL, timeout=(10, 60))
+            r_json = requests.get(VOICE_JSON_URL, timeout=(10, 45))
             r_json.raise_for_status()
             with open(VOICE_JSON_PATH, "wb") as f:
                 f.write(r_json.content)
 
         if not os.path.exists(VOICE_PATH) or os.path.getsize(VOICE_PATH) < 10_000_000:
             print("[MEL Móvil] Descargando modelo de voz daniela.onnx desde Hugging Face...")
-            with requests.get(VOICE_URL, stream=True, timeout=(10, 240)) as r:
+            with requests.get(VOICE_URL, stream=True, timeout=(10, 180)) as r:
                 r.raise_for_status()
                 with open(VOICE_PATH, "wb") as f:
                     for chunk in r.iter_content(chunk_size=1024 * 256):
@@ -94,7 +94,8 @@ voice_piper = None
 syn_config = None
 voice_lock = threading.Lock()
 
-if PiperVoice is not None and asegurar_modelo_voz():
+# Carga Piper solo al ejecutar como servidor principal (Render), no al importarlo desde mel_gui.py en Windows
+if __name__ == "__main__" and PiperVoice is not None and asegurar_modelo_voz():
     try:
         voice_piper = PiperVoice.load(VOICE_PATH)
         if SynthesisConfig is not None:
@@ -133,27 +134,31 @@ def sintetizar_wav_piper(texto):
         return None
 
     with voice_lock:
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wav_file:
-            if syn_config is not None:
-                try:
-                    voice_piper.synthesize_wav(texto_limpio, wav_file, syn_config=syn_config)
-                    return buf.getvalue()
-                except Exception:
-                    pass
-            chunks = list(
-                voice_piper.synthesize(texto_limpio, syn_config=syn_config)
-                if syn_config is not None
-                else voice_piper.synthesize(texto_limpio)
-            )
-            if not chunks:
-                return None
-            wav_file.setnchannels(chunks[0].sample_channels)
-            wav_file.setsampwidth(chunks[0].sample_width)
-            wav_file.setframerate(chunks[0].sample_rate)
-            for ch in chunks:
-                wav_file.writeframes(ch.audio_int16_bytes)
-        return buf.getvalue()
+        try:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wav_file:
+                if syn_config is not None:
+                    try:
+                        voice_piper.synthesize_wav(texto_limpio, wav_file, syn_config=syn_config)
+                        return buf.getvalue()
+                    except Exception:
+                        pass
+                chunks = list(
+                    voice_piper.synthesize(texto_limpio, syn_config=syn_config)
+                    if syn_config is not None
+                    else voice_piper.synthesize(texto_limpio)
+                )
+                if not chunks:
+                    return None
+                wav_file.setnchannels(chunks[0].sample_channels)
+                wav_file.setsampwidth(chunks[0].sample_width)
+                wav_file.setframerate(chunks[0].sample_rate)
+                for ch in chunks:
+                    wav_file.writeframes(ch.audio_int16_bytes)
+            return buf.getvalue()
+        except Exception as exc:
+            print(f"[MEL Móvil] Error sintetizando WAV: {exc}")
+            return None
 
 
 def init_db():
@@ -278,16 +283,16 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                     "model": mod,
                     "messages": mensajes,
                     "temperature": 0.3,
-                    "max_tokens": 1200,
+                    "max_tokens": 1000,
                 }
                 if mod.startswith("openai/gpt-oss"):
-                    payload["max_completion_tokens"] = 1200
+                    payload["max_completion_tokens"] = 1000
                     payload.pop("max_tokens", None)
                 r = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
                     json=payload,
-                    timeout=(8, 60),
+                    timeout=(5, 15),
                 )
                 if r.ok:
                     txt = _extraer_texto_respuesta(r.json())
@@ -309,16 +314,16 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                     headers={
                         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
                         "Content-Type": "application/json",
-                        "HTTP-Referer": "https://mel-movil.onrender.com",
+                        "HTTP-Referer": "https://asistent-mel.onrender.com",
                         "X-Title": "MEL Asistente",
                     },
                     json={
                         "model": mod,
                         "messages": mensajes,
                         "temperature": 0.3,
-                        "max_tokens": 1200,
+                        "max_tokens": 1000,
                     },
-                    timeout=(8, 60),
+                    timeout=(5, 15),
                 )
                 if r.ok:
                     txt = _extraer_texto_respuesta(r.json())
@@ -704,6 +709,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
     let audioActual = null;
     let recognition = null;
     let micActivo = true;
+    let procesandoTurno = false;
 
     function actualizarBotonesBarra() {
       const hayTexto = mensajeInput.value.trim().length > 0 || imagenBase64 !== null;
@@ -835,16 +841,25 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       chat.appendChild(burbujaCarga);
       chat.scrollTop = chat.scrollHeight;
 
+      const controlador = new AbortController();
+      const timer = setTimeout(() => controlador.abort(), 25000);
+
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: controlador.signal
         });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         burbujaCarga.textContent = data.respuesta || 'No pude responder.';
       } catch (err) {
-        burbujaCarga.textContent = 'Error de conexión con MEL.';
+        clearTimeout(timer);
+        burbujaCarga.textContent = err.name === 'AbortError'
+          ? 'El servidor tardó demasiado en responder. Intentá de nuevo.'
+          : 'Error de conexión con MEL.';
       }
     }
 
@@ -865,6 +880,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
         estadoOrbe = 'espera';
         return;
       }
+      if (procesandoTurno) return;
       if (recognition) {
         try { recognition.abort(); } catch (e) {}
       }
@@ -874,13 +890,14 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       recognition.continuous = false;
 
       recognition.onstart = () => {
-        if (!modoVozAbierto || estadoOrbe === 'hablando' || estadoOrbe === 'procesando') return;
+        if (!modoVozAbierto || estadoOrbe === 'hablando' || estadoOrbe === 'procesando' || procesandoTurno) return;
         estadoOrbe = 'escuchando';
         estadoVozBadge.textContent = 'Escuchando...';
         subtituloVoz.textContent = 'Hablame, te escucho...';
       };
 
       recognition.onresult = (event) => {
+        if (procesandoTurno) return;
         let trans = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
           trans += event.results[i][0].transcript;
@@ -892,14 +909,14 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       };
 
       recognition.onerror = () => {
-        if (modoVozAbierto && micActivo && estadoOrbe === 'escuchando') {
-          setTimeout(() => { if (modoVozAbierto && micActivo) iniciarReconocimientoVoz(); }, 600);
+        if (modoVozAbierto && micActivo && estadoOrbe === 'escuchando' && !procesandoTurno) {
+          setTimeout(() => { if (modoVozAbierto && micActivo && !procesandoTurno) iniciarReconocimientoVoz(); }, 600);
         }
       };
 
       recognition.onend = () => {
-        if (modoVozAbierto && micActivo && estadoOrbe === 'escuchando') {
-          setTimeout(() => { if (modoVozAbierto && micActivo) iniciarReconocimientoVoz(); }, 350);
+        if (modoVozAbierto && micActivo && estadoOrbe === 'escuchando' && !procesandoTurno) {
+          setTimeout(() => { if (modoVozAbierto && micActivo && !procesandoTurno) iniciarReconocimientoVoz(); }, 350);
         }
       };
 
@@ -907,6 +924,8 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
     }
 
     async function procesarTurnoVoz(textoUsuario) {
+      if (procesandoTurno) return;
+      procesandoTurno = true;
       if (recognition) {
         try { recognition.abort(); } catch (e) {}
       }
@@ -914,21 +933,35 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       estadoVozBadge.textContent = 'Pensando...';
       agregarBurbuja('user', textoUsuario);
 
+      const controlador = new AbortController();
+      const timer = setTimeout(() => controlador.abort(), 25000);
+
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mensaje: textoUsuario, con_voz: true })
+          body: JSON.stringify({ mensaje: textoUsuario, con_voz: true }),
+          signal: controlador.signal
         });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         const resp = data.respuesta || 'No pude responder.';
         agregarBurbuja('mel', resp);
         subtituloVoz.textContent = resp;
+        procesandoTurno = false;
         reproducirRespuestaVozFull(resp, data.audio_b64 || null);
       } catch (e) {
+        clearTimeout(timer);
+        procesandoTurno = false;
         estadoOrbe = 'escuchando';
-        subtituloVoz.textContent = 'Error de conexión.';
-        if (modoVozAbierto && micActivo) iniciarReconocimientoVoz();
+        estadoVozBadge.textContent = 'Escuchando...';
+        subtituloVoz.textContent = e.name === 'AbortError'
+          ? 'Tardó demasiado en responder. Probá de nuevo...'
+          : 'Error de conexión. Volvé a hablar...';
+        if (modoVozAbierto && micActivo) {
+          setTimeout(() => iniciarReconocimientoVoz(), 700);
+        }
       }
     }
 
@@ -964,8 +997,9 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
     }
 
     canvas.addEventListener('click', () => {
-      if (estadoOrbe === 'hablando') {
+      if (estadoOrbe === 'hablando' || estadoOrbe === 'procesando') {
         detenerAudioActual();
+        procesandoTurno = false;
         estadoOrbe = 'escuchando';
         estadoVozBadge.textContent = 'Escuchando...';
         subtituloVoz.textContent = 'Te escucho...';
@@ -990,6 +1024,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
     function abrirModoVoz() {
       modoVozAbierto = true;
       micActivo = true;
+      procesandoTurno = false;
       btnMicToggle.classList.add('escuchando');
       voiceOverlay.classList.add('activo');
       iniciarReconocimientoVoz();
@@ -997,6 +1032,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
 
     function cerrarModoVoz() {
       modoVozAbierto = false;
+      procesandoTurno = false;
       detenerAudioActual();
       if (recognition) { try { recognition.abort(); } catch (e) {} }
       voiceOverlay.classList.remove('activo');
@@ -1101,7 +1137,7 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
 
                 audio_b64 = ""
                 if con_voz:
-                    wav_bytes = sintetizar_wav_piper(respuesta[:900])
+                    wav_bytes = sintetizar_wav_piper(respuesta[:700])
                     if wav_bytes:
                         audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
 
@@ -1110,13 +1146,13 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
 
             respuesta = consultar_ia_nube(mensaje)
             if not respuesta:
-                respuesta = "No pude conectarme con Groq ni OpenRouter en este momento."
+                respuesta = "No pude conectarme con Groq ni OpenRouter. Revisá las claves API en Render."
 
             guardar_conversacion(f"[Móvil] {mensaje}", respuesta[:1200])
 
             audio_b64 = ""
             if con_voz:
-                wav_bytes = sintetizar_wav_piper(respuesta[:900])
+                wav_bytes = sintetizar_wav_piper(respuesta[:700])
                 if wav_bytes:
                     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
 
@@ -1140,14 +1176,14 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def sincronizar_con_nube(url_nube):
-    if not url_nube:
+def sincronizar_con_nube(url_nube=None):
+    url_objetivo = (url_nube or URL_NUBE_DEFAULT).rstrip("/")
+    if not url_objetivo:
         return
-    url_base = url_nube.rstrip("/")
     headers = {"X-Mel-Token": SYNC_TOKEN, "Content-Type": "application/json"}
     try:
         init_db()
-        r = requests.get(f"{url_base}/api/sync", headers=headers, timeout=10)
+        r = requests.get(f"{url_objetivo}/api/sync", headers=headers, timeout=(15, 75))
         if r.ok:
             data = r.json()
             for c in data.get("conversacion", []):
@@ -1171,8 +1207,8 @@ def sincronizar_con_nube(url_nube):
         payload = {
             "conversacion": [{"entrada": x[0], "salida": x[1], "created_at": x[2]} for x in reversed(locales)]
         }
-        requests.post(f"{url_base}/api/sync", headers=headers, json=payload, timeout=10)
-        print(f"[MEL Sync] Memoria sincronizada con la nube ({url_base}).")
+        requests.post(f"{url_objetivo}/api/sync", headers=headers, json=payload, timeout=(15, 75))
+        print(f"[MEL Sync] Memoria sincronizada con la nube ({url_objetivo}).")
     except Exception as exc:
         print(f"[MEL Sync] No se pudo sincronizar con la nube: {exc}")
 
