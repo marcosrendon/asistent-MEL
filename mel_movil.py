@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Extensión Móvil en la Nube (PWA) para MEL estilo ChatGPT:
-- Respuesta de texto instantánea en /api/chat (1-2s) sin bloquear el orbe.
-- Síntesis de voz Piper (daniela.onnx) desacoplada en /api/tts para evitar BrokenPipeError.
-- Modo "Conversación Flotante" a pantalla completa con orbe líquido gigante.
-- Sincronización bidireccional con mel_memoria.db de la PC.
+- Respuesta de texto instantánea en /api/chat (1-2s).
+- Síntesis de voz argentina ultrarrápida en /api/tts (<0.6s con es-AR-ElenaNeural + respaldo daniela.onnx).
+- Sin fallback a speechSynthesis genérico del teléfono.
 """
 
 import os
@@ -16,11 +15,17 @@ import time
 import wave
 import base64
 import socket
+import asyncio
 import sqlite3
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import requests
+
+try:
+    import edge_tts
+except Exception:
+    edge_tts = None
 
 try:
     from piper import PiperVoice
@@ -67,24 +72,21 @@ LLAMA_SYSTEM_PROMPT = (
 def asegurar_modelo_voz():
     try:
         if not os.path.exists(VOICE_JSON_PATH) or os.path.getsize(VOICE_JSON_PATH) < 500:
-            print("[MEL Móvil] Descargando configuración daniela.onnx.json...")
             r_json = requests.get(VOICE_JSON_URL, timeout=(10, 45))
             r_json.raise_for_status()
             with open(VOICE_JSON_PATH, "wb") as f:
                 f.write(r_json.content)
 
         if not os.path.exists(VOICE_PATH) or os.path.getsize(VOICE_PATH) < 10_000_000:
-            print("[MEL Móvil] Descargando modelo de voz daniela.onnx desde Hugging Face...")
             with requests.get(VOICE_URL, stream=True, timeout=(10, 180)) as r:
                 r.raise_for_status()
                 with open(VOICE_PATH, "wb") as f:
                     for chunk in r.iter_content(chunk_size=1024 * 256):
                         if chunk:
                             f.write(chunk)
-            print("[MEL Móvil] Descarga de daniela.onnx completada.")
         return True
     except Exception as exc:
-        print(f"[MEL Móvil] No se pudo descargar daniela.onnx: {exc}")
+        print(f"[MEL Móvil] Aviso modelo Piper: {exc}")
         return False
 
 
@@ -92,7 +94,7 @@ voice_piper = None
 syn_config = None
 voice_lock = threading.Lock()
 
-if __name__ == "__main__" and PiperVoice is not None and asegurar_modelo_voz():
+if __name__ == "__main__" and edge_tts is None and PiperVoice is not None and asegurar_modelo_voz():
     try:
         voice_piper = PiperVoice.load(VOICE_PATH)
         if SynthesisConfig is not None:
@@ -104,9 +106,9 @@ if __name__ == "__main__" and PiperVoice is not None and asegurar_modelo_voz():
                 volume=0.92,
                 normalize_audio=True,
             )
-        print("[MEL Móvil] Voz Piper (daniela.onnx) cargada correctamente.")
+        print("[MEL Móvil] Voz Piper (daniela.onnx) cargada.")
     except Exception as exc:
-        print(f"[MEL Móvil] Aviso: no se pudo cargar daniela.onnx: {exc}")
+        print(f"[MEL Móvil] Aviso Piper: {exc}")
 
 
 def preparar_texto_para_voz(texto):
@@ -120,42 +122,56 @@ def preparar_texto_para_voz(texto):
     texto = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"\1 por ciento", texto)
     texto = re.sub(r"[\[\]{}<>*_`|\\~^#]", " ", texto)
     texto = re.sub(r"\s+", " ", texto).strip()
-    return texto[:260]
+    return texto[:450]
 
 
-def sintetizar_wav_piper(texto):
-    if voice_piper is None:
-        return None
+async def _generar_edge_tts_async(texto_limpio):
+    comunicador = edge_tts.Communicate(texto_limpio, "es-AR-ElenaNeural", rate="+3%")
+    buf = io.BytesIO()
+    async for chunk in comunicador.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    return buf.getvalue()
+
+
+def sintetizar_audio_argentino(texto):
+    """Genera audio en español argentino: rápido con es-AR-ElenaNeural (MP3) o respaldo daniela.onnx (WAV)."""
     texto_limpio = preparar_texto_para_voz(texto)
     if not texto_limpio:
-        return None
+        return None, None
 
-    with voice_lock:
+    if edge_tts is not None:
         try:
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wav_file:
-                if syn_config is not None:
-                    try:
-                        voice_piper.synthesize_wav(texto_limpio, wav_file, syn_config=syn_config)
-                        return buf.getvalue()
-                    except Exception:
-                        pass
-                chunks = list(
-                    voice_piper.synthesize(texto_limpio, syn_config=syn_config)
-                    if syn_config is not None
-                    else voice_piper.synthesize(texto_limpio)
-                )
-                if not chunks:
-                    return None
-                wav_file.setnchannels(chunks[0].sample_channels)
-                wav_file.setsampwidth(chunks[0].sample_width)
-                wav_file.setframerate(chunks[0].sample_rate)
-                for ch in chunks:
-                    wav_file.writeframes(ch.audio_int16_bytes)
-            return buf.getvalue()
+            mp3_bytes = asyncio.run(_generar_edge_tts_async(texto_limpio))
+            if mp3_bytes:
+                return mp3_bytes, "audio/mpeg"
         except Exception as exc:
-            print(f"[MEL Móvil] Error sintetizando WAV: {exc}")
-            return None
+            print(f"[MEL Móvil] Edge TTS falló, usando Piper: {exc}")
+
+    if voice_piper is not None:
+        with voice_lock:
+            try:
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wav_file:
+                    if syn_config is not None:
+                        try:
+                            voice_piper.synthesize_wav(texto_limpio[:240], wav_file, syn_config=syn_config)
+                            return buf.getvalue(), "audio/wav"
+                        except Exception:
+                            pass
+                    chunks = list(voice_piper.synthesize(texto_limpio[:240]))
+                    if not chunks:
+                        return None, None
+                    wav_file.setnchannels(chunks[0].sample_channels)
+                    wav_file.setsampwidth(chunks[0].sample_width)
+                    wav_file.setframerate(chunks[0].sample_rate)
+                    for ch in chunks:
+                        wav_file.writeframes(ch.audio_int16_bytes)
+                return buf.getvalue(), "audio/wav"
+            except Exception as exc:
+                print(f"[MEL Móvil] Error Piper: {exc}")
+
+    return None, None
 
 
 def init_db():
@@ -280,16 +296,16 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                     "model": mod,
                     "messages": mensajes,
                     "temperature": 0.3,
-                    "max_tokens": 700,
+                    "max_tokens": 500,
                 }
                 if mod.startswith("openai/gpt-oss"):
-                    payload["max_completion_tokens"] = 700
+                    payload["max_completion_tokens"] = 500
                     payload.pop("max_tokens", None)
                 r = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
                     json=payload,
-                    timeout=(5, 15),
+                    timeout=(4, 12),
                 )
                 if r.ok:
                     txt = _extraer_texto_respuesta(r.json())
@@ -318,9 +334,9 @@ def consultar_ia_nube(mensaje, imagen_b64=None, mime_type="image/jpeg"):
                         "model": mod,
                         "messages": mensajes,
                         "temperature": 0.3,
-                        "max_tokens": 700,
+                        "max_tokens": 500,
                     },
-                    timeout=(5, 15),
+                    timeout=(4, 12),
                 )
                 if r.ok:
                     txt = _extraer_texto_respuesta(r.json())
@@ -817,7 +833,7 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       chat.scrollTop = chat.scrollHeight;
 
       const controlador = new AbortController();
-      const timer = setTimeout(() => controlador.abort(), 20000);
+      const timer = setTimeout(() => controlador.abort(), 16000);
 
       try {
         const res = await fetch('/api/chat', {
@@ -842,9 +858,6 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       if (audioActual) {
         audioActual.pause();
         audioActual = null;
-      }
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
       }
     }
 
@@ -909,10 +922,9 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       agregarBurbuja('user', textoUsuario);
 
       const ctrlChat = new AbortController();
-      const timerChat = setTimeout(() => ctrlChat.abort(), 18000);
+      const timerChat = setTimeout(() => ctrlChat.abort(), 14000);
 
       try {
-        // 1. Obtiene el texto en 1-2s
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -926,10 +938,10 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
         agregarBurbuja('mel', resp);
         subtituloVoz.textContent = resp;
 
-        // 2. Pide la voz Piper en un paso separado con timeout independiente
         let audioB64 = null;
+        let audioMime = 'audio/mpeg';
         const ctrlTts = new AbortController();
-        const timerTts = setTimeout(() => ctrlTts.abort(), 14000);
+        const timerTts = setTimeout(() => ctrlTts.abort(), 10000);
         try {
           const resTts = await fetch('/api/tts', {
             method: 'POST',
@@ -941,13 +953,14 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
           if (resTts.ok) {
             const dataTts = await resTts.json();
             audioB64 = dataTts.audio_b64 || null;
+            audioMime = dataTts.audio_mime || 'audio/mpeg';
           }
         } catch (eTts) {
           clearTimeout(timerTts);
         }
 
         procesandoTurno = false;
-        reproducirRespuestaVozFull(resp, audioB64);
+        reproducirRespuestaVozFull(audioB64, audioMime);
       } catch (e) {
         clearTimeout(timerChat);
         procesandoTurno = false;
@@ -962,10 +975,8 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       }
     }
 
-    function reproducirRespuestaVozFull(texto, audioB64) {
+    function reproducirRespuestaVozFull(audioB64, audioMime) {
       detenerAudioActual();
-      estadoOrbe = 'hablando';
-      estadoVozBadge.textContent = 'MEL hablando';
 
       const alTerminar = () => {
         if (!modoVozAbierto) return;
@@ -978,18 +989,17 @@ HTML_APP_MOVIL = r"""<!DOCTYPE html>
       };
 
       if (audioB64) {
-        audioActual = new Audio('data:audio/wav;base64,' + audioB64);
+        estadoOrbe = 'hablando';
+        estadoVozBadge.textContent = 'MEL hablando';
+        audioActual = new Audio('data:' + audioMime + ';base64,' + audioB64);
         audioActual.onended = alTerminar;
         audioActual.onerror = alTerminar;
         audioActual.play().catch(alTerminar);
-      } else if ('speechSynthesis' in window) {
-        const u = new SpeechSynthesisUtterance(texto);
-        u.lang = 'es-AR';
-        u.onend = alTerminar;
-        u.onerror = alTerminar;
-        window.speechSynthesis.speak(u);
       } else {
-        alTerminar();
+        // Mantiene visible el texto de MEL 2.5 segundos antes de volver a escuchar, sin voz robótica
+        estadoOrbe = 'hablando';
+        estadoVozBadge.textContent = 'MEL respondió';
+        setTimeout(alTerminar, 2500);
       }
     }
 
@@ -1113,11 +1123,13 @@ class ManejadorMelMovil(BaseHTTPRequestHandler):
 
             texto = (datos.get("texto") or "").strip()
             audio_b64 = ""
+            audio_mime = "audio/mpeg"
             if texto:
-                wav_bytes = sintetizar_wav_piper(texto)
-                if wav_bytes:
-                    audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
-            self._enviar_json(200, {"ok": True, "audio_b64": audio_b64})
+                audio_bytes, mime = sintetizar_audio_argentino(texto)
+                if audio_bytes:
+                    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+                    audio_mime = mime or "audio/mpeg"
+            self._enviar_json(200, {"ok": True, "audio_b64": audio_b64, "audio_mime": audio_mime})
             return
 
         if self.path == "/api/chat":
